@@ -31,6 +31,8 @@ from datetime import datetime, timedelta, timezone
 # ---- Notion IDs (already set up in your workspace) -------------------------
 VIDEOS_DB_ID = os.environ.get("NOTION_VIDEOS_DB_ID", "429c9abe698a8073a22acfd47bb30530")
 STATS_DB_ID = os.environ.get("NOTION_STATS_DB_ID", "429c9abe698a81a1bb00d38ee8e90835")
+HOURLY_DB_ID = os.environ.get("NOTION_HOURLY_DB_ID", "429c9abe698a80488e9ec4cf9b65ccee")   # "Views by the Hour"
+COUNT_DB_ID = os.environ.get("NOTION_COUNT_DB_ID", "429c9abe698a80df8a54ffd2e841d352")     # "Views Count"
 
 # Your local timezone (Singapore, UTC+8) decides what "today" is for daily rows.
 LOCAL_TZ = timezone(timedelta(hours=8))
@@ -198,30 +200,71 @@ def sync_channel(now):
     print(f"Channel '{ch['title']}': {ch['subscribers']} subs, {ch['views']} views, {ch['videos']} videos")
 
 
-def sync_videos():
+def title_of(row):
+    return "".join(t.get("plain_text", "") for t in row["properties"].get("Name", {}).get("title", []))
+
+
+def log_hourly_gain(title, gained, total, now):
+    # The gain happened since the previous sync (~15 min ago), so file it under
+    # the hour in the middle of that window.
+    t = now - timedelta(minutes=7)
+    notion("POST", "pages", {"parent": {"database_id": HOURLY_DB_ID}, "properties": {
+        "Name": {"title": [{"text": {"content": title}}]},
+        "Snapshot Time": {"date": {"start": now.isoformat(timespec="seconds")}},
+        "Hour": {"select": {"name": f"{t.hour:02d}:00"}},
+        "Day": {"select": {"name": t.strftime("%a")}},
+        "Views Gained": num(gained),
+        "Total Views": num(total),
+    }})
+
+
+def update_views_count(totals):
+    """One row per video in the 'Views Count' table, matched by name."""
+    existing = {}
+    for row in notion_query_all(COUNT_DB_ID, {"property": "Name", "title": {"is_not_empty": True}}):
+        existing.setdefault(title_of(row), row["id"])
+    for title, views in totals.items():
+        props = {"Name": {"title": [{"text": {"content": title}}]}, "Views": num(views)}
+        if title in existing:
+            notion("PATCH", f"pages/{existing[title]}", {"properties": props})
+        else:
+            notion("POST", "pages", {"parent": {"database_id": COUNT_DB_ID}, "properties": props})
+
+
+def sync_videos(now):
     rows = notion_query_all(VIDEOS_DB_ID, {"property": "URL", "url": {"is_not_empty": True}})
-    row_ids = {}
+    by_vid = {}
     for row in rows:
         vid = extract_video_id(row["properties"].get("URL", {}).get("url"))
         if vid:
-            row_ids.setdefault(vid, []).append(row["id"])
+            by_vid.setdefault(vid, []).append(row)
         else:
             print(f"  skipped row {row['id']}: couldn't read a video ID from its URL")
 
-    if not row_ids:
+    if not by_vid:
         print("No videos with YouTube URLs yet.")
         return
 
-    stats = get_video_stats(list(row_ids))
-    for vid, page_ids in row_ids.items():
+    stats = get_video_stats(list(by_vid))
+    totals = {}
+    for vid, vid_rows in by_vid.items():
         s = stats.get(vid)
         if not s:
             print(f"  {vid}: not found on YouTube (private, deleted, or typo in URL)")
             continue
+        title = title_of(vid_rows[0]) or vid
+        previous = vid_rows[0]["properties"].get("Views", {}).get("number")
         props = {"Views": num(s["views"]), "Likes": num(s["likes"]), "Comments": num(s["comments"])}
-        for page_id in page_ids:
-            notion("PATCH", f"pages/{page_id}", {"properties": props})
-        print(f"  {vid}: {s['views']} views, {s['likes']} likes, {s['comments']} comments")
+        for row in vid_rows:
+            notion("PATCH", f"pages/{row['id']}", {"properties": props})
+        if s["views"] is not None:
+            totals[title] = s["views"]
+            if previous is not None and s["views"] > previous:
+                log_hourly_gain(title, s["views"] - int(previous), s["views"], now)
+        gained = "" if previous is None or s["views"] is None else f" (+{max(0, s['views'] - int(previous))})"
+        print(f"  {vid}: {s['views']} views{gained}, {s['likes']} likes, {s['comments']} comments")
+
+    update_views_count(totals)
 
 
 def main():
@@ -232,7 +275,7 @@ def main():
     print(f"YouTube API key: {len(key)} characters, starts with '{key[:4]}' (normal keys are 39 chars and start with 'AIza')")
     now = datetime.now(LOCAL_TZ)
     sync_channel(now)
-    sync_videos()
+    sync_videos(now)
     print(f"Done at {now:%Y-%m-%d %H:%M} (SGT)")
 
 
