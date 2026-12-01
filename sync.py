@@ -54,14 +54,19 @@ def http(method, url, headers=None, body=None):
         raise RuntimeError(f"{method} {url.split('?')[0]} failed ({e.code}): {detail}") from None
 
 
+def clean(value):
+    """Strip spaces, line breaks and stray quotes that sneak in when pasting secrets."""
+    return (value or "").strip().strip('"').strip("'").strip()
+
+
 def yt_get(path, **params):
-    params["key"] = os.environ["YOUTUBE_API_KEY"]
+    params["key"] = clean(os.environ["YOUTUBE_API_KEY"])
     return http("GET", f"{YT_BASE}/{path}?{urllib.parse.urlencode(params)}")
 
 
 def notion(method, path, body=None):
     headers = {
-        "Authorization": f"Bearer {os.environ['NOTION_TOKEN']}",
+        "Authorization": f"Bearer {clean(os.environ['NOTION_TOKEN'])}",
         "Notion-Version": NOTION_VERSION,
         "Content-Type": "application/json",
     }
@@ -106,8 +111,17 @@ def extract_video_id(url):
 
 
 def get_channel_stats():
-    channel_id = os.environ.get("YT_CHANNEL_ID", "").strip()
-    handle = os.environ.get("YT_HANDLE", "").strip()
+    channel_id = clean(os.environ.get("YT_CHANNEL_ID"))
+    handle = clean(os.environ.get("YT_HANDLE"))
+    # Accept a full channel link, a handle, or a handle link in YT_CHANNEL_ID too.
+    m = re.search(r"(UC[A-Za-z0-9_-]{22})", channel_id)
+    if m:
+        channel_id = m.group(1)
+    elif channel_id:
+        h = re.search(r"@([A-Za-z0-9._-]+)", channel_id)
+        handle = "@" + h.group(1) if h else channel_id
+        channel_id = ""
+    print(f"Looking up channel by {'ID ' + channel_id[:4] + '...' if channel_id else 'handle ' + handle}")
     if channel_id:
         resp = yt_get("channels", part="statistics,snippet", id=channel_id)
     elif handle:
@@ -211,9 +225,11 @@ def sync_videos():
 
 
 def main():
-    missing = [v for v in ("YOUTUBE_API_KEY", "NOTION_TOKEN") if not os.environ.get(v)]
+    missing = [v for v in ("YOUTUBE_API_KEY", "NOTION_TOKEN") if not clean(os.environ.get(v))]
     if missing:
         sys.exit(f"Missing environment variables: {', '.join(missing)}")
+    key = clean(os.environ["YOUTUBE_API_KEY"])
+    print(f"YouTube API key: {len(key)} characters, starts with '{key[:4]}' (normal keys are 39 chars and start with 'AIza')")
     now = datetime.now(LOCAL_TZ)
     sync_channel(now)
     sync_videos()
